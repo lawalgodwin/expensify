@@ -1,0 +1,85 @@
+{
+	# Global options
+	# Set an ACME contact email (used by Let's Encrypt).
+	email villetosystems@gmail.com
+}
+
+api.villeto.com {
+	encode zstd gzip
+
+	# Proxy all requests to the blue API gateway
+	reverse_proxy api-gateway-blue:3000 {
+		# pass client IP (no port)
+		header_up X-Real-IP {http.request.remote.host}
+		# Host and standard X-Forwarded-* headers are forwarded by default
+	}
+
+	reverse_proxy /extractor* extractor-blue:8000 {
+		header_up X-Real-IP {http.request.remote.host}
+	}
+
+	# reverse_proxy /flower* flower:5555 {
+	# 	header_up X-Real-IP {http.request.remote.host}
+	# }
+
+	# Add extractor proxy at /extractor → host.docker.internal:8000
+	# @extractor_root path /extractor
+	# redir @extractor_root /extractor/ 308
+	# handle_path /extractor* {
+	# 	reverse_proxy extractor-blue:8000 {
+	# 		header_up X-Real-IP {http.request.remote.host}
+	# 		header_up Host {http.request.host}
+	# 		transport http {
+	# 			versions 1.1
+	# 		}
+	# 	}
+	# }
+
+	# redirect /flower -> /flower/
+	@flower_root path /flower
+	redir @flower_root /flower/ 308
+
+	# Proxy requests for /flower/* (do NOT strip the prefix)
+	reverse_proxy /flower* flower:5555 {
+		header_up Host {http.request.host}
+		header_up X-Real-IP {http.request.remote.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+		transport http {
+			versions 1.1
+		}
+	}
+
+	# Add Ollama proxy at /ollama → host.docker.internal:11434
+	# handle_path strips the /ollama prefix before forwarding (so /ollama/api/health -> /api/health)
+	handle_path /ollama/* {
+		reverse_proxy host.docker.internal:11434 {
+			header_up X-Real-IP {http.request.remote.host}
+			header_up Host {http.request.host}
+			# allow HTTP/2 cleartext if Ollama ever uses it, and ensure streaming behaves
+			transport http {
+				versions 1.1
+			}
+		}
+	}
+
+	handle_path /ollama {
+		reverse_proxy host.docker.internal:11434 {
+			header_up X-Real-IP {http.request.remote.host}
+			header_up Host {http.request.host}
+			# allow HTTP/2 cleartext if Ollama ever uses it, and ensure streaming behaves
+			transport http {
+				versions 1.1
+			}
+		}
+	}
+
+	# Rotated JSON access log written to the caddy data volume (/data inside container)
+	log {
+		output file /data/local-access.log {
+			roll_size 5mb
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		format json
+	}
+}

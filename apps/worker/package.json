@@ -1,0 +1,18 @@
+{
+  "name": "@app/worker",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "packageManager": "pnpm@10.18.3",
+  "dependencies": {
+    "@nestjs/event-emitter": "^3.0.1",
+    "amqp-connection-manager": "^5.0.0",
+    "amqplib": "^0.10.9"
+  }
+}

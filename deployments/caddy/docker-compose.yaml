@@ -1,0 +1,23 @@
+services:
+  caddy:
+    image: caddy:2
+    container_name: caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /opt/caddy/conf:/etc/caddy
+      - /opt/caddy/site:/srv
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - web
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+volumes:
+  caddy_data:
+  caddy_config:
+networks:
+  web:
+    external: true

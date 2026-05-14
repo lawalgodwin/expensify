@@ -1,0 +1,6 @@
+{
+	email youremail@example.com
+}
+localhost {
+	respond "caddy starting"
+}

@@ -1,0 +1,209 @@
+name: Blue/Green CI/CD
+
+on:
+  push:
+    branches: ["main"]
+
+env:
+  REGISTRY: ghcr.io
+  BLUE_DIR: /opt/blue
+  GREEN_DIR: /opt/green
+  CADDY_COMPOSE_DIR: /opt/caddy
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service:
+          - name: api-gateway
+            dockerfile: ./apps/api-gateway/Dockerfile
+          - name: worker
+            dockerfile: ./apps/worker/Dockerfile
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v2
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (blue & green tags)
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          file: ${{ matrix.service.dockerfile }}
+          target: prod
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.service.name }}:blue
+            ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ matrix.service.name }}:green
+
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (needed because we rsync repo contents )
+        uses: actions/checkout@v4
+
+      - name: Write SSH key to disk
+        run: |
+          echo "${{ secrets.VPS_SSH_KEY }}" | tr -d '\r' > /tmp/ssh_key
+          chmod 600 /tmp/ssh_key
+
+      # ------ Copy repo contents to the VPS inactive dir (idempotent) ------
+      # We copy the repository into the inactive env dir. This ensures the server uses the
+      # latest prod-docker-compose.yaml and any .env files you keep in repo.
+      - name: Determine active/inactive env on remote
+        id: compute-env
+        run: |
+          # Query remote to get current active env; default to blue if missing
+          ACTIVE_ENV=$(ssh -o StrictHostKeyChecking=no -i /tmp/ssh_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} 'if [ -f /opt/active_env ]; then cat /opt/active_env; else echo "blue"; fi')
+          if [ "$ACTIVE_ENV" = "blue" ]; then
+            INACTIVE_ENV="green"
+          else
+            INACTIVE_ENV="blue"
+          fi
+          echo "ACTIVE_ENV=${ACTIVE_ENV}" >> $GITHUB_OUTPUT
+          echo "INACTIVE_ENV=${INACTIVE_ENV}" >> $GITHUB_OUTPUT
+
+      - name: Rsync repository files to the appropriate directories in the VPS
+        run: |
+          # Ensure remote dir exists by copying the caddy config into the VPS.
+          rsync -avz --delete \
+            -e "ssh -i /tmp/ssh_key -o StrictHostKeyChecking=no" \
+            ${{ github.workspace }}/deployments/caddy/* \
+            ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:${{ env.CADDY_COMPOSE_DIR }}
+          # Ensure the caddy-switching script exists on the VPS.
+            scp -i /tmp/ssh_key -o StrictHostKeyChecking=no \
+            ${{ github.workspace }}/deployments/update_caddy_env.sh \
+            ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:/opt
+          # Ensure the caddy-switching script update_caddy_env.sh is executable.
+            ssh -i /tmp/ssh_key -o StrictHostKeyChecking=no \
+            ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }} \
+            chmod +x /opt/update_caddy_env.sh
+
+      - name: Rsync repository to inactive environment directory
+        run: |
+          INACTIVE_REMOTE_DIR="/opt/${{ steps.compute-env.outputs.INACTIVE_ENV }}"
+          INACTIVE_LOCAL_ENV="${{ steps.compute-env.outputs.INACTIVE_ENV }}"
+          # Ensure remote dir exists
+          # Copy the directory of the inactive environment into the VPS
+          rsync -avz --delete \
+            -e "ssh -i /tmp/ssh_key -o StrictHostKeyChecking=no" \
+            ${{ github.workspace }}/deployments/$INACTIVE_LOCAL_ENV/* \
+            ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:$INACTIVE_REMOTE_DIR
+
+      # ------ On-remote idempotent startup and deploy steps ------
+      - name: Deploy to inactive environment (idempotent) and test
+        uses: appleboy/ssh-action@v0.1.10
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          timeout: 30m
+          script: |
+            set -euo pipefail
+
+            # --- config from job outputs ---
+            ACTIVE_ENV="${{ steps.compute-env.outputs.ACTIVE_ENV }}"
+            INACTIVE_ENV="${{ steps.compute-env.outputs.INACTIVE_ENV }}"
+            INACTIVE_DIR="/opt/${INACTIVE_ENV}"
+            BLUE_DIR="/opt/blue"
+            GREEN_DIR="/opt/green"
+            CADDY_DIR="${{ env.CADDY_COMPOSE_DIR }}"
+
+            echo "Active environment (as seen at start): ${ACTIVE_ENV}"
+            echo "Inactive environment to deploy to: ${INACTIVE_ENV}"
+            echo "Inactive dir: ${INACTIVE_DIR}"
+
+            # Ensure the 'web' network exists (shared network for app <-> caddy)
+            docker network create --driver bridge web 2>/dev/null || true
+
+            # Idempotent: ensure Caddy container exists and is running (CI should not create config files)
+            if ! docker ps --format '{{.Names}}' | grep -q '^caddy$'; then
+              echo "Caddy not running — attempting to start using pre-provisioned compose at ${CADDY_DIR}"
+              if [ -f "${CADDY_DIR}/docker-compose.yaml" ]; then
+                cd "${CADDY_DIR}"
+                docker compose -f docker-compose.yaml up -d
+              else
+                echo "ERROR: expected ${CADDY_DIR}/docker-compose.yml to exist (you are yet to provision Caddy config)." >&2
+                exit 10
+              fi
+              # give it a moment
+              sleep 5
+            else
+              echo "Caddy already running"
+            fi
+
+            # Ensure Caddy attached to web network
+            docker network connect web caddy 2>/dev/null || true
+
+            # Ensure /opt/active_env exists and default to blue, and ensure blue env is started idempotently
+            if [ ! -f /opt/active_env ]; then
+              echo "blue" > /opt/active_env
+              echo "Initialized /opt/active_env -> blue"
+              ACTIVE_ENV="blue"
+            fi
+
+            echo "Ensuring active (${ACTIVE_ENV}) environment services are up (idempotent)"
+            ACTIVE_DIR="/opt/${ACTIVE_ENV}"
+            if [ -f "${ACTIVE_DIR}/prod-docker-compose.yaml" ]; then
+              # Login to GHCR for private images (GHCR_PAT must be stored in repo secrets)
+              if [ -n "${{ secrets.GHCR_PAT }}" ]; then
+                echo "${{ secrets.GHCR_PAT }}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin || true
+              fi
+
+              docker compose -f "${ACTIVE_DIR}/prod-docker-compose.yaml" pull || true
+              docker compose -f "${ACTIVE_DIR}/prod-docker-compose.yaml" up -d || true
+            else
+              echo "Warning: ${ACTIVE_DIR}/prod-docker-compose.yaml not present yet; active environment may not be fully configured"
+            fi
+
+            # Deploy to inactive env: pull images (from GHCR) and start stack (no server-side build)
+            echo "Pulling images and starting stack for ${INACTIVE_ENV}..."
+            if [ -f "${INACTIVE_DIR}/prod-docker-compose.yaml" ]; then
+              # login to GHCR so we can pull private images
+              if [ -n "${{ secrets.GHCR_PAT }}" ]; then
+                echo "${{ secrets.GHCR_PAT }}" | docker login ghcr.io -u "${{ github.repository_owner }}" --password-stdin || true
+              fi
+
+              docker compose -f "${INACTIVE_DIR}/prod-docker-compose.yaml" pull
+              docker compose -f "${INACTIVE_DIR}/prod-docker-compose.yaml" up -d
+            else
+              echo "ERROR: expected ${INACTIVE_DIR}/prod-docker-compose.yaml to exist. Aborting." >&2
+              exit 11
+            fi
+
+            # Wait a short while for containers to initialize
+            sleep 8
+
+            # In-network healthcheck using curl image (use 'latest' tag which is available)
+            echo "Running in-network health check for api-gateway-${INACTIVE_ENV}..."
+            docker pull curlimages/curl:latest || true
+            docker run --rm --network web curlimages/curl:latest \
+              curl -sSf -w '\n' "http://api-gateway-${INACTIVE_ENV}:3000/" || (echo "api-gateway health check failed" && exit 12)
+
+            # If health check passed — flip the active env pointer and trigger Caddy update
+            echo "${INACTIVE_ENV}" > /opt/active_env
+            echo "Active environment flipped to: $(cat /opt/active_env)"
+
+            # Call update script to atomically copy/validate/reload Caddy config
+            if [ -x /opt/update_caddy_env.sh ]; then
+              echo "Invoking /opt/update_caddy_env.sh to reload Caddy..."
+              /opt/update_caddy_env.sh
+            else
+              echo "WARNING: /opt/update_caddy_env.sh not found or not executable. You must update Caddy manually." >&2
+              exit 13
+            fi
+
+            echo "Deploy to ${INACTIVE_ENV} successful. Clean up optional."
+            # Optional prune (comment out during debugging)
+            docker system prune -f || true

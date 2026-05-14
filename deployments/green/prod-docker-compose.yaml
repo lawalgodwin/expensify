@@ -1,0 +1,31 @@
+services:
+
+  api-gateway-green:
+    image: ghcr.io/villetostream/api-gateway:green
+    container_name: api-gateway-green
+    restart: always
+    depends_on:
+      - worker-green
+    environment:
+      - NODE_ENV=production
+      - WORKER_HOST=worker-green
+      - WORKER_PORT=3001
+    env_file:
+      - ../.env
+    networks:
+      - web
+
+  worker-green:
+    image: ghcr.io/villetostream/worker:green
+    container_name: worker-green
+    restart: always
+    environment:
+      - NODE_ENV=production
+    env_file:
+      - ../.env
+    networks:
+      - web
+
+networks:
+  web:
+    external: true
